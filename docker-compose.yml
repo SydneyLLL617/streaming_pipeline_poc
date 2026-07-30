@@ -67,7 +67,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       TOPIC: cashout-requests
-      TARGET_EPS: "15000"
+      TARGET_EPS: "20"
     depends_on:
       kafka-topic-init:
         condition: service_completed_successfully
