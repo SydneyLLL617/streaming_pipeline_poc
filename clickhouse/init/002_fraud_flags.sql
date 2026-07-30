@@ -49,5 +49,5 @@ SELECT
     e.*,
     f.event_id != '' AS is_flagged,
     f.flag_reason AS flag_reason
-FROM enriched_events FINAL AS e
+FROM enriched_events AS e FINAL
 LEFT JOIN (SELECT * FROM fraud_flags FINAL) AS f ON e.event_id = f.event_id;

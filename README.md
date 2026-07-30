@@ -24,15 +24,39 @@ producer -> cashout-requests -> [Flink job] -> enriched-events
 
 ## Bringing everything up
 
-From the repo root:
+Which command you need depends on whether images already exist locally.
+
+### First time, or after changing a Dockerfile / requirements file
+
+This builds the `producer` and Flink images before starting anything:
+
+```bash
+docker compose up -d --build
+```
+
+### Images already built, containers stopped/removed, nothing changed
+
+No rebuild needed — Docker reuses the cached images:
 
 ```bash
 docker compose up -d
 ```
 
-This starts Kafka, creates the topics, starts the producer, starts the Flink
-cluster, and submits the fraud detection job — in that order, via
-`depends_on`. No manual job submission step is needed.
+(`docker compose up -d` builds automatically the *first* time an image is
+missing, so plain `up -d` also works for the very first run. `--build` is
+only needed when you've changed something and want to force a rebuild.)
+
+### Containers were merely stopped (not removed) — e.g. via `docker compose stop`, PC shutdown, or WSL restart
+
+Nothing to build or recreate — just resume the existing containers:
+
+```bash
+docker compose start
+```
+
+This starts Kafka, creates the topics (or confirms they exist), starts the
+producer, starts the Flink cluster, and submits the fraud detection job — in
+that order, via `depends_on`. No manual job submission step is needed.
 
 Check that everything came up correctly:
 
@@ -75,14 +99,47 @@ docker exec jobmanager flink run -m jobmanager:8081 -py /opt/flink/usrlib/fraud_
 
 ## Stopping everything
 
+Two different commands, with very different consequences — pick based on
+whether you want to keep container state (topics, ClickHouse data) around.
+
+### Pause, keep data (recommended for "I'll pick this back up later")
+
+```bash
+docker compose stop
+```
+
+Containers stop but are **not removed** — their filesystems (including
+Kafka topic data and ClickHouse's data directory, neither of which use a
+named volume) are preserved. Resume tomorrow with:
+
+```bash
+docker compose start
+```
+
+No build required.
+
+### Tear down completely (loses data)
+
 ```bash
 docker compose down
 ```
 
-Note: no volumes are defined, so stopping+removing containers (`down`) loses
-all Kafka data. Use `docker compose stop` instead if you want to pause
-without losing topic data (see "if WSL stops unexpectedly" note below).
+This removes the containers. Since no volumes are defined, this **loses
+all Kafka topic data and ClickHouse data**. Bringing it back up afterwards
+still doesn't require a rebuild (images stay cached) — use
+`docker compose up -d` — but the pipeline starts from a clean slate.
 
-If WSL itself restarts (or the host sleeps), all containers exit together
-with code 255 but are **not removed** — just bring them back with
-`docker compose up -d` and existing data/topics are preserved.
+### If WSL itself restarts (or the host sleeps) without you running `down`
+
+All containers exit together (commonly with code 255) but are **not
+removed** — same situation as `docker compose stop` above. Just run
+`docker compose start` (or `docker compose up -d`, which also works) and
+existing data/topics are preserved. No build needed either way.
+
+### Quick reference
+
+| Situation | Command | Rebuild needed? | Data preserved? |
+|---|---|---|---|
+| First run, or Dockerfile/requirements changed | `docker compose up -d --build` | Yes | n/a |
+| Images exist, containers removed (`down`), nothing changed | `docker compose up -d` | No | No (fresh state) |
+| Containers merely stopped (`stop`, PC shutdown, WSL restart) | `docker compose start` | No | Yes |

@@ -54,6 +54,9 @@ services:
       nofile:
         soft: 262144
         hard: 262144
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: changeme
     volumes:
       - ./clickhouse/init:/docker-entrypoint-initdb.d
     depends_on:
@@ -111,7 +114,7 @@ services:
       until flink list -m jobmanager:8081 > /dev/null 2>&1; do
         echo 'waiting for jobmanager...'; sleep 2;
       done;
-      flink run -m jobmanager:8081 -py /opt/flink/usrlib/fraud_detection_job.py;
+      flink run -d -m jobmanager:8081 -py /opt/flink/usrlib/fraud_detection_job.py;
       "
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092

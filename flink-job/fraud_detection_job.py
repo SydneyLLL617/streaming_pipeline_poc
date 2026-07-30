@@ -2,9 +2,10 @@ import json
 import os
 from datetime import datetime, timezone
 
-from pyflink.common import Types, WatermarkStrategy
+from pyflink.common import Duration, Types, WatermarkStrategy
 from pyflink.common.serialization import SimpleStringSchema
 from pyflink.common.time import Time
+from pyflink.common.watermark_strategy import TimestampAssigner
 from pyflink.datastream import (
     StreamExecutionEnvironment,
     ProcessFunction,
@@ -21,9 +22,26 @@ from pyflink.datastream.state import ValueStateDescriptor, StateTtlConfig
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 SOURCE_TOPIC = os.environ.get("SOURCE_TOPIC", "cashout-requests")
 FRAUD_ALERTS_TOPIC = os.environ.get("FRAUD_ALERTS_TOPIC", "fraud-alerts")
-FRAUD_AMOUNT_THRESHOLD = float(os.environ.get("FRAUD_AMOUNT_THRESHOLD", "5000"))
+FRAUD_AMOUNT_THRESHOLD = float(os.environ.get("FRAUD_AMOUNT_THRESHOLD", "1000"))
 FLINK_PARALLELISM = int(os.environ.get("FLINK_PARALLELISM", "2"))
 DEDUP_TTL_SECONDS = int(os.environ.get("DEDUP_TTL_SECONDS", "300"))
+WATERMARK_MAX_OUT_OF_ORDERNESS_SECONDS = int(
+    os.environ.get("WATERMARK_MAX_OUT_OF_ORDERNESS_SECONDS", "30")
+)
+VELOCITY_WINDOW_SECONDS = int(os.environ.get("VELOCITY_WINDOW_SECONDS", "30"))
+
+
+class RequestTimestampAssigner(TimestampAssigner):
+    """Extracts event time (ms since epoch) from request_timestamp, so the
+    watermark strategy tracks progress against when requests actually
+    happened rather than when Flink gets around to processing them --
+    otherwise event-time features like the velocity check below can't
+    distinguish a genuinely late event from one that's merely out of order.
+    """
+
+    def extract_timestamp(self, value, record_timestamp):
+        event = json.loads(value)
+        return int(datetime.fromisoformat(event["request_timestamp"]).timestamp() * 1000)
 
 
 class DeduplicateByEventId(KeyedProcessFunction):
@@ -78,6 +96,42 @@ class DetectFraud(ProcessFunction):
             yield json.dumps(event)
 
 
+class DetectVelocityFraud(KeyedProcessFunction):
+    """Flags a cashout if the same user made another cashout within
+    VELOCITY_WINDOW_SECONDS of it, comparing event time rather than
+    processing time -- so a request delayed in transit is still checked
+    against the actual gap between requests, not the gap between when Flink
+    happened to see them.
+    """
+
+    def open(self, runtime_context):
+        ttl_config = (
+            StateTtlConfig.new_builder(Time.seconds(VELOCITY_WINDOW_SECONDS * 2))
+            .set_update_type(StateTtlConfig.UpdateType.OnCreateAndWrite)
+            .set_state_visibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+            .build()
+        )
+        descriptor = ValueStateDescriptor("last_cashout_event_time", Types.LONG())
+        descriptor.enable_time_to_live(ttl_config)
+        self.last_cashout_state = runtime_context.get_state(descriptor)
+
+    def process_element(self, value, ctx):
+        event_time = ctx.timestamp()
+        last_event_time = self.last_cashout_state.value()
+
+        if (
+            last_event_time is not None
+            and event_time - last_event_time <= VELOCITY_WINDOW_SECONDS * 1000
+        ):
+            event = json.loads(value)
+            event["ingestion_time"] = datetime.now(timezone.utc).isoformat()
+            event["is_flagged"] = True
+            event["flag_reason"] = f"2 cashouts within {VELOCITY_WINDOW_SECONDS}s for user"
+            yield json.dumps(event)
+
+        self.last_cashout_state.update(event_time)
+
+
 def build_kafka_sink(topic: str) -> KafkaSink:
     return (
         KafkaSink.builder()
@@ -106,8 +160,12 @@ def main():
         .build()
     )
 
+    watermark_strategy = WatermarkStrategy.for_bounded_out_of_orderness(
+        Duration.of_seconds(WATERMARK_MAX_OUT_OF_ORDERNESS_SECONDS)
+    ).with_timestamp_assigner(RequestTimestampAssigner())
+
     raw_stream = env.from_source(
-        source, WatermarkStrategy.no_watermarks(), "cashout-requests-source"
+        source, watermark_strategy, "cashout-requests-source"
     )
 
     deduped = (
@@ -115,7 +173,13 @@ def main():
         .process(DeduplicateByEventId(), output_type=Types.STRING())
     )
 
-    fraud_stream = deduped.process(DetectFraud(), output_type=Types.STRING())
+    amount_flagged = deduped.process(DetectFraud(), output_type=Types.STRING())
+    velocity_flagged = (
+        deduped.key_by(lambda v: json.loads(v)["user_id"], key_type=Types.STRING())
+        .process(DetectVelocityFraud(), output_type=Types.STRING())
+    )
+
+    fraud_stream = amount_flagged.union(velocity_flagged)
     fraud_stream.sink_to(build_kafka_sink(FRAUD_ALERTS_TOPIC))
 
     env.execute("cashout-fraud-detection")
