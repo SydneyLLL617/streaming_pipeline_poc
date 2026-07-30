@@ -89,6 +89,13 @@ services:
       CONFIG_STORAGE_TOPIC: connect-configs
       OFFSET_STORAGE_TOPIC: connect-offsets
       STATUS_STORAGE_TOPIC: connect-status
+      # Debezium's default JsonConverter wraps every message in a
+      # {"schema": ..., "payload": {before, after, ...}} envelope. The Flink
+      # job reads before/after off the top level (flat), so without this the
+      # broadcast account-status map never populates and the high-risk/
+      # frozen-account rule silently never fires.
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
     depends_on:
       kafka-topic-init:
         condition: service_completed_successfully
@@ -189,5 +196,8 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
-      - taskmanager
+      taskmanager:
+        condition: service_started
+      debezium-connector-init:
+        condition: service_completed_successfully
     restart: "no"

@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-from pyflink.common import Duration, Types, WatermarkStrategy
+from pyflink.common import Duration, RestartStrategies, Types, WatermarkStrategy
 from pyflink.common.serialization import SimpleStringSchema
 from pyflink.common.time import Time
 from pyflink.common.watermark_strategy import TimestampAssigner
@@ -204,6 +204,11 @@ def build_kafka_sink(topic: str) -> KafkaSink:
 def main():
     env = StreamExecutionEnvironment.get_execution_environment()
     env.set_parallelism(FLINK_PARALLELISM)
+    # Without an explicit strategy, Flink defaults to zero retries, so a
+    # transient failure -- e.g. the accounts-cdc-source starting before
+    # Debezium has created cdc.public.accounts -- kills the job permanently
+    # instead of recovering once the dependency is ready.
+    env.set_restart_strategy(RestartStrategies.fixed_delay_restart(5, 10000))
 
     source = (
         KafkaSource.builder()

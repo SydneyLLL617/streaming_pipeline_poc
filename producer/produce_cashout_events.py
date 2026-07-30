@@ -81,7 +81,7 @@ HOT_USER_ID_RATE = 0.15
 # uniform(5, 12000) put ~92% of events over the (default) 1000 threshold,
 # making the high-amount rule fire on almost every event.
 AMOUNT_BUCKETS = ["normal", "elevated", "high"]
-AMOUNT_BUCKET_WEIGHTS = [85, 10, 5]
+AMOUNT_BUCKET_WEIGHTS = [50, 20, 30]
 AMOUNT_RANGES = {
     "normal": (5, 500),
     "elevated": (500, 1000),
