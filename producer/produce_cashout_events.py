@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+import psycopg2
 from confluent_kafka import Producer
 from faker import Faker
 
@@ -15,8 +16,47 @@ TOPIC = os.environ.get("TOPIC", "cashout-requests")
 TARGET_EPS = int(os.environ.get("TARGET_EPS", "15000"))
 REPORT_INTERVAL_SEC = float(os.environ.get("REPORT_INTERVAL_SEC", "1"))
 
+POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "localhost")
+POSTGRES_PORT = os.environ.get("POSTGRES_PORT", "5432")
+POSTGRES_USER = os.environ.get("POSTGRES_USER", "debezium")
+POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "debezium")
+POSTGRES_DB = os.environ.get("POSTGRES_DB", "fraud_platform")
+
 CASHOUT_METHODS = ["bank_transfer", "paypal", "crypto_wallet", "gift_card", "debit_card"]
 CURRENCIES = ["USD", "EUR", "GBP", "SGD", "JPY"]
+
+
+def fetch_ids(query, retries=30, delay_sec=2):
+    """Pulls account/merchant ids from Postgres, retrying while its
+    docker-entrypoint-initdb.d scripts are still seeding the tables.
+
+    account_id and merchant_id must come from the same rows Debezium is
+    watching -- otherwise cashout events would reference accounts that
+    don't exist in the accounts table, and the Flink job's account-status
+    enrichment would never have anything to match against.
+    """
+    last_error = None
+    for _ in range(retries):
+        try:
+            conn = psycopg2.connect(
+                host=POSTGRES_HOST,
+                port=POSTGRES_PORT,
+                user=POSTGRES_USER,
+                password=POSTGRES_PASSWORD,
+                dbname=POSTGRES_DB,
+            )
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(query)
+                    return [str(row[0]) for row in cur.fetchall()]
+            finally:
+                conn.close()
+        except psycopg2.OperationalError as e:
+            last_error = e
+            print(f"waiting for postgres... ({e})", file=sys.stderr)
+            time.sleep(delay_sec)
+    raise RuntimeError(f"could not reach postgres after {retries} retries") from last_error
+
 
 # Pre-generate pools of fake values up front. Calling Faker per-field per-event
 # is a real bottleneck at 15k events/sec; sampling from fixed pools keeps
@@ -25,10 +65,10 @@ CURRENCIES = ["USD", "EUR", "GBP", "SGD", "JPY"]
 _fake = Faker()
 POOL_SIZE = 5000
 USER_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
-ACCOUNT_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
+ACCOUNT_IDS = fetch_ids("SELECT account_id FROM accounts")
 DEVICE_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
 IPS = [_fake.ipv4() for _ in range(POOL_SIZE)]
-MERCHANT_IDS = [str(uuid.uuid4()) for _ in range(1000)]
+MERCHANT_IDS = fetch_ids("SELECT merchant_id FROM merchants")
 
 
 def make_event():

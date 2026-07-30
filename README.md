@@ -1,22 +1,37 @@
 # streaming_pipeline_poc
 
 A Kafka + Flink streaming pipeline PoC: a producer generates synthetic
-cashout events, a PyFlink job enriches them and flags potential fraud, and
-the results land on two output Kafka topics.
+cashout events (against a pool of accounts/merchants seeded in Postgres), a
+PyFlink job enriches them and flags potential fraud, and the results land on
+two output Kafka topics. Debezium streams live changes to the Postgres
+`accounts` table (frozen, re-scored as high risk, etc.) into Kafka so the
+Flink job can flag cashouts against *current* account state, not just a
+point-in-time snapshot.
 
 ## Architecture
 
 ```
-producer -> cashout-requests -> [Flink job] -> enriched-events
-                                             -> fraud-alerts (flagged only)
+postgres (accounts, merchants) --[Debezium CDC]--> cdc.public.accounts --\
+                                                                           v
+producer -> cashout-requests -----------------------------------> [Flink job] -> fraud-alerts (flagged only)
 ```
 
 - **kafka** — single-node Kafka broker (KRaft mode)
-- **kafka-topic-init** — one-shot job that creates the three topics, then exits (Exited (0) is expected)
+- **kafka-topic-init** — one-shot job that creates the Kafka-native topics, then exits (Exited (0) is expected)
 - **kafka-ui** — web UI for browsing topics/messages
-- **producer** — generates cashout events onto `cashout-requests`
+- **postgres** — source-of-truth `accounts`/`merchants` tables; seeded with sample data on first start
+- **kafka-connect** / **debezium-connector-init** — Kafka Connect running the Debezium Postgres connector; `debezium-connector-init` registers the connector via REST, then exits (Exited (0) is expected)
+- **producer** — generates cashout events onto `cashout-requests`, sampling `account_id`/`merchant_id` from the Postgres tables above
 - **jobmanager** / **taskmanager** — Flink cluster
 - **flink-job-submitter** — one-shot job that waits for the jobmanager, then submits `fraud_detection_job.py`, then exits (Exited (0) is expected)
+
+To see the CDC path flag something live, freeze an account while the pipeline is running:
+
+```bash
+docker exec -it postgres psql -U debezium -d fraud_platform -c "UPDATE accounts SET status = 'frozen' WHERE account_id = (SELECT account_id FROM accounts WHERE status = 'active' LIMIT 1) RETURNING account_id;"
+```
+
+then watch `fraud-alerts` (see Monitoring below) for that account's next cashout event.
 
 ## Prerequisites
 

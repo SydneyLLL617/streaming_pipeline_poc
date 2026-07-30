@@ -63,6 +63,69 @@ services:
       kafka-topic-init:
         condition: service_completed_successfully
 
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    environment:
+      POSTGRES_USER: debezium
+      POSTGRES_PASSWORD: debezium
+      POSTGRES_DB: fraud_platform
+    # logical replication is required for Debezium's pgoutput plugin to
+    # stream row changes; it's off by default.
+    command: ["postgres", "-c", "wal_level=logical"]
+    ports:
+      - "5432:5432"     # host access for inspecting/editing accounts directly
+    volumes:
+      - ./postgres/init:/docker-entrypoint-initdb.d
+
+  kafka-connect:
+    image: debezium/connect:2.7.3.Final
+    container_name: kafka-connect
+    ports:
+      - "8083:8083"     # Kafka Connect REST API
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: debezium-connect
+      CONFIG_STORAGE_TOPIC: connect-configs
+      OFFSET_STORAGE_TOPIC: connect-offsets
+      STATUS_STORAGE_TOPIC: connect-status
+    depends_on:
+      kafka-topic-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_started
+
+  debezium-connector-init:
+    image: curlimages/curl:8.10.1
+    container_name: debezium-connector-init
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "
+      until [ \"$(curl -s -o /dev/null -w '%{http_code}' http://kafka-connect:8083/connectors)\" = \"200\" ]; do
+        echo 'waiting for kafka-connect...'; sleep 2;
+      done;
+      curl -s -X POST -H 'Content-Type: application/json' http://kafka-connect:8083/connectors -d '{
+        \"name\": \"accounts-connector\",
+        \"config\": {
+          \"connector.class\": \"io.debezium.connector.postgresql.PostgresConnector\",
+          \"database.hostname\": \"postgres\",
+          \"database.port\": \"5432\",
+          \"database.user\": \"debezium\",
+          \"database.password\": \"debezium\",
+          \"database.dbname\": \"fraud_platform\",
+          \"topic.prefix\": \"cdc\",
+          \"table.include.list\": \"public.accounts,public.merchants\",
+          \"plugin.name\": \"pgoutput\",
+          \"publication.name\": \"debezium_publication\",
+          \"publication.autocreate.mode\": \"filtered\",
+          \"slot.name\": \"debezium_slot\"
+        }
+      }';
+      "
+    depends_on:
+      - kafka-connect
+    restart: "no"
+
   producer:
     build:
       context: ./producer
@@ -71,9 +134,16 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       TOPIC: cashout-requests
       TARGET_EPS: "20"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: debezium
+      POSTGRES_PASSWORD: debezium
+      POSTGRES_DB: fraud_platform
     depends_on:
       kafka-topic-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_started
 
   jobmanager:
     build:

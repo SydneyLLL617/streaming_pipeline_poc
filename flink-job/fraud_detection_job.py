@@ -10,6 +10,7 @@ from pyflink.datastream import (
     StreamExecutionEnvironment,
     ProcessFunction,
     KeyedProcessFunction,
+    KeyedBroadcastProcessFunction,
 )
 from pyflink.datastream.connectors.kafka import (
     KafkaSource,
@@ -17,10 +18,11 @@ from pyflink.datastream.connectors.kafka import (
     KafkaRecordSerializationSchema,
     KafkaOffsetsInitializer,
 )
-from pyflink.datastream.state import ValueStateDescriptor, StateTtlConfig
+from pyflink.datastream.state import ValueStateDescriptor, StateTtlConfig, MapStateDescriptor
 
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 SOURCE_TOPIC = os.environ.get("SOURCE_TOPIC", "cashout-requests")
+ACCOUNT_CDC_TOPIC = os.environ.get("ACCOUNT_CDC_TOPIC", "cdc.public.accounts")
 FRAUD_ALERTS_TOPIC = os.environ.get("FRAUD_ALERTS_TOPIC", "fraud-alerts")
 FRAUD_AMOUNT_THRESHOLD = float(os.environ.get("FRAUD_AMOUNT_THRESHOLD", "1000"))
 FLINK_PARALLELISM = int(os.environ.get("FLINK_PARALLELISM", "2"))
@@ -132,6 +134,59 @@ class DetectVelocityFraud(KeyedProcessFunction):
         self.last_cashout_state.update(event_time)
 
 
+# account_id -> JSON {"status": ..., "risk_tier": ...}, fed by Debezium CDC
+# events off the accounts table. Broadcast (not keyed) state because every
+# parallel subtask of the cashout stream needs the full account table, not
+# just the slice for the keys it happens to own.
+ACCOUNT_STATE_DESCRIPTOR = MapStateDescriptor("account-status", Types.STRING(), Types.STRING())
+
+
+class EnrichWithAccountStatus(KeyedBroadcastProcessFunction):
+    """Flags a cashout if the account it's on is currently frozen or rated
+    high risk, per the latest state Debezium has streamed out of Postgres.
+
+    Unlike DetectFraud/DetectVelocityFraud above, this rule isn't computed
+    from the cashout event itself -- it depends on external, mutable
+    account state, which is exactly what broadcast state is for: the
+    account-status stream is small and infrequently updated relative to
+    cashout traffic, so it's broadcast to every subtask instead of shuffled
+    by key.
+    """
+
+    def process_element(self, value, ctx):
+        event = json.loads(value)
+        account_state = ctx.get_broadcast_state(ACCOUNT_STATE_DESCRIPTOR)
+        account_json = account_state.get(event["account_id"])
+        if account_json is None:
+            return
+
+        account = json.loads(account_json)
+        if account.get("status") == "frozen" or account.get("risk_tier") == "high":
+            event["ingestion_time"] = datetime.now(timezone.utc).isoformat()
+            event["is_flagged"] = True
+            event["flag_reason"] = (
+                f"account status={account.get('status')} risk_tier={account.get('risk_tier')}"
+            )
+            yield json.dumps(event)
+
+    def process_broadcast_element(self, value, ctx):
+        cdc_event = json.loads(value)
+        after = cdc_event.get("after")
+        account_state = ctx.get_broadcast_state(ACCOUNT_STATE_DESCRIPTOR)
+
+        if after is None:
+            # Deletes carry the pre-delete row in "before" instead.
+            before = cdc_event.get("before")
+            if before is not None:
+                account_state.remove(before["account_id"])
+            return
+
+        account_state.put(
+            after["account_id"],
+            json.dumps({"status": after["status"], "risk_tier": after["risk_tier"]}),
+        )
+
+
 def build_kafka_sink(topic: str) -> KafkaSink:
     return (
         KafkaSink.builder()
@@ -179,7 +234,29 @@ def main():
         .process(DetectVelocityFraud(), output_type=Types.STRING())
     )
 
-    fraud_stream = amount_flagged.union(velocity_flagged)
+    account_source = (
+        KafkaSource.builder()
+        .set_bootstrap_servers(KAFKA_BOOTSTRAP_SERVERS)
+        .set_topics(ACCOUNT_CDC_TOPIC)
+        .set_group_id("fraud-detection-job-accounts")
+        # earliest(), not latest(): the job needs the full current table
+        # state -- including Debezium's initial snapshot of pre-existing
+        # rows -- not just changes that happen after this job starts.
+        .set_starting_offsets(KafkaOffsetsInitializer.earliest())
+        .set_value_only_deserializer(SimpleStringSchema())
+        .build()
+    )
+    account_broadcast = env.from_source(
+        account_source, WatermarkStrategy.no_watermarks(), "accounts-cdc-source"
+    ).broadcast(ACCOUNT_STATE_DESCRIPTOR)
+
+    account_flagged = (
+        deduped.key_by(lambda v: json.loads(v)["account_id"], key_type=Types.STRING())
+        .connect(account_broadcast)
+        .process(EnrichWithAccountStatus(), output_type=Types.STRING())
+    )
+
+    fraud_stream = amount_flagged.union(velocity_flagged, account_flagged)
     fraud_stream.sink_to(build_kafka_sink(FRAUD_ALERTS_TOPIC))
 
     env.execute("cashout-fraud-detection")
