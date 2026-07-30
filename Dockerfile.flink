@@ -1,0 +1,15 @@
+FROM flink:1.18.1-scala_2.12-java11
+
+# Kafka connector (fat jar) matching this Flink version, used by both the
+# DataStream KafkaSource/KafkaSink in fraud_detection_job.py.
+RUN wget -P /opt/flink/lib/ \
+    https://repo.maven.apache.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.1.0-1.18/flink-sql-connector-kafka-3.1.0-1.18.jar
+
+RUN apt-get update -y && \
+    apt-get install -y python3 python3-pip python3-dev && \
+    ln -s /usr/bin/python3 /usr/bin/python && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir apache-flink==1.18.1
+
+COPY flink-job/fraud_detection_job.py /opt/flink/usrlib/fraud_detection_job.py

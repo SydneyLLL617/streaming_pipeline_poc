@@ -1,0 +1,124 @@
+import json
+import os
+import random
+import signal
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+from confluent_kafka import Producer
+from faker import Faker
+
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9094")
+TOPIC = os.environ.get("TOPIC", "cashout-requests")
+TARGET_EPS = int(os.environ.get("TARGET_EPS", "15000"))
+REPORT_INTERVAL_SEC = float(os.environ.get("REPORT_INTERVAL_SEC", "1"))
+
+CASHOUT_METHODS = ["bank_transfer", "paypal", "crypto_wallet", "gift_card", "debit_card"]
+CURRENCIES = ["USD", "EUR", "GBP", "SGD", "JPY"]
+
+# Pre-generate pools of fake values up front. Calling Faker per-field per-event
+# is a real bottleneck at 15k events/sec; sampling from fixed pools keeps
+# per-event CPU cost low so the producer -- not Kafka -- doesn't become the
+# throughput ceiling.
+_fake = Faker()
+POOL_SIZE = 5000
+USER_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
+ACCOUNT_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
+DEVICE_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
+IPS = [_fake.ipv4() for _ in range(POOL_SIZE)]
+MERCHANT_IDS = [str(uuid.uuid4()) for _ in range(1000)]
+
+
+def make_event():
+    return {
+        "user_id": random.choice(USER_IDS),
+        "account_id": random.choice(ACCOUNT_IDS),
+        "merchant_id": random.choice(MERCHANT_IDS),
+        "amount": round(random.uniform(5, 12000), 2),
+        "currency": random.choice(CURRENCIES),
+        "cashout_method": random.choice(CASHOUT_METHODS),
+        "device_id": random.choice(DEVICE_IDS),
+        "ip_address": random.choice(IPS),
+        "request_timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def delivery_error_cb(err, msg):
+    if err is not None:
+        print(f"delivery failed: {err}", file=sys.stderr)
+
+
+def main():
+    producer_conf = {
+        "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
+        "linger.ms": 5,
+        "batch.num.messages": 10000,
+        "batch.size": 262144,
+        "queue.buffering.max.messages": 1000000,
+        "queue.buffering.max.kbytes": 1048576,
+        "compression.type": "lz4",
+        "acks": "1",
+    }
+    producer = Producer(producer_conf)
+
+    running = {"flag": True}
+
+    def handle_shutdown(signum, frame):
+        running["flag"] = False
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
+    print(f"producing to {KAFKA_BOOTSTRAP_SERVERS} topic={TOPIC} target_eps={TARGET_EPS}")
+
+    interval_start = time.monotonic()
+    sent_since_report = 0
+    total_sent = 0
+
+    # Pace in small batches rather than sleeping per-message: sleeping after
+    # every message caps throughput at a few thousand/sec due to timer
+    # resolution and syscall overhead.
+    batch_size = max(1, TARGET_EPS // 100)  # ~10ms worth of events per batch
+    target_batch_interval = batch_size / TARGET_EPS if TARGET_EPS > 0 else 0
+
+    while running["flag"]:
+        batch_start = time.monotonic()
+
+        for _ in range(batch_size):
+            event = make_event()
+            try:
+                producer.produce(
+                    TOPIC,
+                    value=json.dumps(event).encode("utf-8"),
+                    callback=delivery_error_cb,
+                )
+            except BufferError:
+                producer.poll(0.1)
+                continue
+            sent_since_report += 1
+            total_sent += 1
+
+        producer.poll(0)
+
+        now = time.monotonic()
+        elapsed = now - interval_start
+        if elapsed >= REPORT_INTERVAL_SEC:
+            actual_eps = sent_since_report / elapsed
+            print(f"actual_eps={actual_eps:.0f} target_eps={TARGET_EPS} total_sent={total_sent}")
+            sent_since_report = 0
+            interval_start = now
+
+        batch_elapsed = time.monotonic() - batch_start
+        sleep_for = target_batch_interval - batch_elapsed
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    print("shutting down, flushing outstanding messages...")
+    producer.flush(30)
+    print(f"done. total_sent={total_sent}")
+
+
+if __name__ == "__main__":
+    main()
