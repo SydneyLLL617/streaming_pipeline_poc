@@ -30,7 +30,6 @@ services:
         echo 'waiting for kafka...'; sleep 2;
       done;
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic cashout-requests --partitions 6 --replication-factor 1;
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic enriched-events --partitions 6 --replication-factor 1;
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic fraud-alerts --partitions 3 --replication-factor 1;
       "
 
@@ -44,6 +43,22 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
     depends_on:
       - kafka
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: clickhouse
+    ports:
+      - "8123:8123"     # HTTP interface + built-in Play UI (http://localhost:8123/play)
+      - "9000:9000"     # native client protocol
+    ulimits:            # ClickHouse's docs call this out as required; low defaults cause it to fail under load
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - ./clickhouse/init:/docker-entrypoint-initdb.d
+    depends_on:
+      kafka-topic-init:
+        condition: service_completed_successfully
 
   producer:
     build:

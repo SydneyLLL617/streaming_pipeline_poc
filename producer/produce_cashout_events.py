@@ -33,6 +33,7 @@ MERCHANT_IDS = [str(uuid.uuid4()) for _ in range(1000)]
 
 def make_event():
     return {
+        "event_id": str(uuid.uuid4()),
         "user_id": random.choice(USER_IDS),
         "account_id": random.choice(ACCOUNT_IDS),
         "merchant_id": random.choice(MERCHANT_IDS),
