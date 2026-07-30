@@ -9,28 +9,43 @@ KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9
 TOPIC = os.environ.get("FRAUD_ALERTS_TOPIC", "fraud-alerts")
 
 RED = "\033[91m"
+YELLOW = "\033[93m"
+MAGENTA = "\033[95m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
 BANNER = "=" * 60
 
 
+def classify_alert(reason: str) -> tuple:
+    """Returns (color, header) based on which Flink rule set flag_reason."""
+    if reason.startswith("account status="):
+        return YELLOW, "⚠️  FRAUD ALERT — HIGH-RISK ACCOUNT"
+    if reason.startswith("2 cashouts within"):
+        return MAGENTA, "⚡ FRAUD ALERT — HIGH FREQUENCY"
+    if reason.startswith("amount exceeds"):
+        return RED, "\U0001F6A8 FRAUD ALERT — HIGH AMOUNT"
+    return RED, "\U0001F6A8 FRAUD ALERT"
+
+
 def format_alert(event: dict) -> str:
     detected_at = event.get("ingestion_time", datetime.now(timezone.utc).isoformat())
     amount = event.get("amount")
     amount_str = f"${amount:,.2f}" if isinstance(amount, (int, float)) else str(amount)
+    reason = event.get("flag_reason", "")
+    color, header = classify_alert(reason)
 
     lines = [
-        f"{RED}{BOLD}{BANNER}{RESET}",
-        f"{RED}{BOLD}\U0001F6A8 FRAUD ALERT{RESET}",
-        f"{RED}{BOLD}{BANNER}{RESET}",
+        f"{color}{BOLD}{BANNER}{RESET}",
+        f"{color}{BOLD}{header}{RESET}",
+        f"{color}{BOLD}{BANNER}{RESET}",
         f"Detected at:   {detected_at}",
         f"Event ID:      {event.get('event_id')}",
         f"User ID:       {event.get('user_id')}",
         f"Amount:        {amount_str} {event.get('currency', '')}",
         f"Method:        {event.get('cashout_method')}",
-        f"Reason:        {event.get('flag_reason')}",
-        f"{RED}{BOLD}{BANNER}{RESET}",
+        f"Reason:        {reason}",
+        f"{color}{BOLD}{BANNER}{RESET}",
         "",
     ]
     return "\n".join(lines)

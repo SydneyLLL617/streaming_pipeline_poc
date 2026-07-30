@@ -70,14 +70,44 @@ DEVICE_IDS = [str(uuid.uuid4()) for _ in range(POOL_SIZE)]
 IPS = [_fake.ipv4() for _ in range(POOL_SIZE)]
 MERCHANT_IDS = fetch_ids("SELECT merchant_id FROM merchants")
 
+# A small subset of users reused far more often than the general pool, so
+# repeat cashouts within the velocity job's window actually happen for
+# *someone* instead of being drowned out by 5000 near-never-repeating ids.
+HOT_USER_IDS = USER_IDS[:50]
+HOT_USER_ID_RATE = 0.15
+
+# Amount is bucketed instead of drawn uniformly over the full range so that
+# only a minority of events land above FRAUD_AMOUNT_THRESHOLD -- a flat
+# uniform(5, 12000) put ~92% of events over the (default) 1000 threshold,
+# making the high-amount rule fire on almost every event.
+AMOUNT_BUCKETS = ["normal", "elevated", "high"]
+AMOUNT_BUCKET_WEIGHTS = [85, 10, 5]
+AMOUNT_RANGES = {
+    "normal": (5, 500),
+    "elevated": (500, 1000),
+    "high": (1000, 12000),
+}
+
+
+def _random_amount():
+    bucket = random.choices(AMOUNT_BUCKETS, weights=AMOUNT_BUCKET_WEIGHTS)[0]
+    low, high = AMOUNT_RANGES[bucket]
+    return round(random.uniform(low, high), 2)
+
+
+def _random_user_id():
+    if random.random() < HOT_USER_ID_RATE:
+        return random.choice(HOT_USER_IDS)
+    return random.choice(USER_IDS)
+
 
 def make_event():
     return {
         "event_id": str(uuid.uuid4()),
-        "user_id": random.choice(USER_IDS),
+        "user_id": _random_user_id(),
         "account_id": random.choice(ACCOUNT_IDS),
         "merchant_id": random.choice(MERCHANT_IDS),
-        "amount": round(random.uniform(5, 12000), 2),
+        "amount": _random_amount(),
         "currency": random.choice(CURRENCIES),
         "cashout_method": random.choice(CASHOUT_METHODS),
         "device_id": random.choice(DEVICE_IDS),

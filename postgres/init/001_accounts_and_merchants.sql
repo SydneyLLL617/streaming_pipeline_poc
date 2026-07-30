@@ -22,15 +22,15 @@ CREATE TABLE merchants
     updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- 500 synthetic accounts, ~5% pre-seeded as frozen/high-risk so the fraud
--- job has something to catch immediately on startup (via Debezium's initial
--- snapshot) without waiting for a live update.
+-- 500 synthetic accounts, ~8% pre-seeded frozen and ~12% high-risk so the
+-- fraud job has something to catch immediately on startup (via Debezium's
+-- initial snapshot) without waiting for a live update.
 INSERT INTO accounts (account_id, user_id, status, risk_tier, kyc_verified)
 SELECT
     gen_random_uuid(),
     gen_random_uuid(),
-    CASE WHEN random() < 0.03 THEN 'frozen' ELSE 'active' END,
-    CASE WHEN random() < 0.05 THEN 'high' WHEN random() < 0.20 THEN 'medium' ELSE 'low' END,
+    CASE WHEN random() < 0.08 THEN 'frozen' ELSE 'active' END,
+    CASE WHEN random() < 0.12 THEN 'high' WHEN random() < 0.30 THEN 'medium' ELSE 'low' END,
     random() > 0.02
 FROM generate_series(1, 500);
 
